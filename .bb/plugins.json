@@ -1,0 +1,8 @@
+{
+  "$schema": "https://getbb.app/schemas/plugins.schema.json",
+  "schemaVersion": 1,
+  "name": "lukelabonte-bb-plugins",
+  "plugins": [
+    { "name": "project-skills", "source": "./plugins/project-skills" }
+  ]
+}
