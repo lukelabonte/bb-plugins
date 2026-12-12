@@ -1,10 +1,10 @@
-import { parseLocationList } from "./locations.ts";
 import {
+  allLocations,
+  EMPTY_LOCATION_STATE,
   locationsForProject,
-  parseProjectPicks,
+  type LocationState,
   type ProjectLocationChoice,
-  type ProjectPicks,
-} from "./project-picks.ts";
+} from "./location-state.ts";
 import { scanLocations } from "./scanner.ts";
 import {
   buildSkillIndex,
@@ -15,23 +15,11 @@ import {
 } from "./skill-index.ts";
 import { syncSkillLinks, type SkillLinkSyncResult } from "./skill-links.ts";
 
-export interface ProjectSkillsSettings {
-  locations: string;
-  autoDiscover: boolean;
-  defaultLocations: string;
-  projectLocations: string;
-}
-
-export interface ParsedSettings {
-  locations: string[];
-  autoDiscover: boolean;
-  defaultLocations: string[];
-  picks: ProjectPicks;
-}
-
 export interface ProjectSkillsServiceDeps {
   homeDir: string;
-  readSettings: () => Promise<ProjectSkillsSettings>;
+  loadState: () => Promise<LocationState>;
+  saveState: (state: LocationState) => Promise<void>;
+  readAutoDiscover: () => Promise<boolean>;
   /** Folder listed in `bb.skills` that holds the generated skill links. */
   resolveLinkRoot: () => Promise<string>;
   /**
@@ -39,6 +27,9 @@ export interface ProjectSkillsServiceDeps {
    * asked. Called after the links change.
    */
   listIndexedSkillNames: () => Promise<ReadonlySet<string> | null>;
+  /** Called after every state change and sync, so open settings pages refresh. */
+  onChanged: () => void;
+  now: () => Date;
   log: { info(message: string): void; warn(message: string): void };
 }
 
@@ -48,74 +39,120 @@ export interface SyncReport {
   verifiedByBb: boolean;
 }
 
-export function parseSettings(raw: ProjectSkillsSettings): ParsedSettings {
-  return {
-    locations: parseLocationList(raw.locations),
-    autoDiscover: raw.autoDiscover,
-    defaultLocations: parseLocationList(raw.defaultLocations),
-    picks: parseProjectPicks(raw.projectLocations),
-  };
+export interface LastSync {
+  at: string;
+  trigger: string;
+  error: string | null;
+  verifiedByBb: boolean;
 }
 
 /**
- * Keeps the generated skill links in step with the configured locations and
- * answers, synchronously, which skills a project gets. `configure()` cannot
- * await, so it reads the snapshot from the last sync.
+ * Owns the location state, keeps the generated skill links in step with it,
+ * and answers synchronously which skills a project gets. `configure()`
+ * cannot await, so it reads the snapshot from the last sync.
  */
 export class ProjectSkillsService {
   readonly #deps: ProjectSkillsServiceDeps;
+  #state: LocationState = EMPTY_LOCATION_STATE;
   #index: SkillIndex = EMPTY_SKILL_INDEX;
-  #settings: ParsedSettings = {
-    locations: [],
-    autoDiscover: true,
-    defaultLocations: [],
-    picks: {},
-  };
+  #autoDiscover = true;
+  #lastSync: LastSync | null = null;
   #queue: Promise<unknown> = Promise.resolve();
 
   constructor(deps: ProjectSkillsServiceDeps) {
     this.#deps = deps;
   }
 
+  get state(): LocationState {
+    return this.#state;
+  }
+
   get index(): SkillIndex {
     return this.#index;
   }
 
-  get settings(): ParsedSettings {
-    return this.#settings;
+  get autoDiscover(): boolean {
+    return this.#autoDiscover;
   }
 
-  /** Rescans every location and rebuilds the links. Calls run one at a time. */
+  get lastSync(): LastSync | null {
+    return this.#lastSync;
+  }
+
+  /** Loads stored state so selection works before the first sync finishes. */
+  async load(): Promise<void> {
+    this.#state = await this.#deps.loadState();
+  }
+
+  /**
+   * Applies a change to the stored state, saves it, and rescans. Changes run
+   * one at a time, so two quick edits can't overwrite each other.
+   */
+  update(change: (state: LocationState) => LocationState, trigger: string): Promise<SyncReport> {
+    return this.#enqueue(async () => {
+      const next = change(this.#state);
+      await this.#deps.saveState(next);
+      this.#state = next;
+      return this.#sync(trigger);
+    });
+  }
+
+  /** Saves the project the settings page last showed; no rescan needed. */
+  rememberProject(projectId: string): Promise<void> {
+    return this.#enqueue(async () => {
+      const next = { ...this.#state, lastProjectId: projectId };
+      await this.#deps.saveState(next);
+      this.#state = next;
+    });
+  }
+
+  /** Rescans every location and rebuilds the links. */
   sync(trigger: string): Promise<SyncReport> {
-    const run = this.#queue.then(() => this.#sync(trigger));
-    this.#queue = run.catch(() => undefined);
-    return run;
-  }
-
-  /** Applies new settings to selection right away, before the rescan finishes. */
-  updateSettings(raw: ProjectSkillsSettings): void {
-    this.#settings = parseSettings(raw);
+    return this.#enqueue(() => this.#sync(trigger));
   }
 
   locationsFor(projectId: string): ProjectLocationChoice {
-    return locationsForProject({
-      projectId,
-      picks: this.#settings.picks,
-      defaultLocations: this.#settings.defaultLocations,
-      configuredLocations: this.#settings.locations,
-    });
+    return locationsForProject(this.#state, projectId);
   }
 
   skillNamesFor(projectId: string): string[] {
     return skillNamesForLocations(this.#index, this.locationsFor(projectId).locations);
   }
 
+  #enqueue<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.#queue.then(work);
+    this.#queue = run.catch(() => undefined);
+    return run;
+  }
+
   async #sync(trigger: string): Promise<SyncReport> {
-    const settings = parseSettings(await this.#deps.readSettings());
-    this.#settings = settings;
-    const scans = await scanLocations(settings.locations, {
+    try {
+      const report = await this.#scanAndLink(trigger);
+      this.#lastSync = {
+        at: this.#deps.now().toISOString(),
+        trigger,
+        error: null,
+        verifiedByBb: report.verifiedByBb,
+      };
+      return report;
+    } catch (error) {
+      this.#lastSync = {
+        at: this.#deps.now().toISOString(),
+        trigger,
+        error: error instanceof Error ? error.message : String(error),
+        verifiedByBb: false,
+      };
+      throw error;
+    } finally {
+      this.#deps.onChanged();
+    }
+  }
+
+  async #scanAndLink(trigger: string): Promise<SyncReport> {
+    this.#autoDiscover = await this.#deps.readAutoDiscover();
+    const scans = await scanLocations(allLocations(this.#state), {
       homeDir: this.#deps.homeDir,
-      autoDiscover: settings.autoDiscover,
+      autoDiscover: this.#autoDiscover,
     });
     const scannedIndex = buildSkillIndex(scans);
 
@@ -125,17 +162,12 @@ export class ProjectSkillsService {
       scannedIndex,
       new Set(this.#index.skills.map((skill) => skill.name)),
     );
-    const links = await syncSkillLinks(
-      await this.#deps.resolveLinkRoot(),
-      scannedIndex.skills,
-    );
+    const links = await syncSkillLinks(await this.#deps.resolveLinkRoot(), scannedIndex.skills);
     const indexedNames = await this.#deps.listIndexedSkillNames();
     this.#index = restrictToIndexedNames(scannedIndex, indexedNames);
 
     for (const scan of scans) {
-      if (scan.state !== "ok") {
-        this.#deps.log.warn(`location ${scan.location} is ${scan.state}`);
-      }
+      if (scan.state !== "ok") this.#deps.log.warn(`location ${scan.location} is ${scan.state}`);
     }
     if (links.added.length > 0 || links.removed.length > 0) {
       this.#deps.log.info(
