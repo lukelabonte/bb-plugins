@@ -1,0 +1,4 @@
+node_modules/
+dist/
+# Links to discovered skill folders, rebuilt by the plugin on every sync.
+generated-skills/

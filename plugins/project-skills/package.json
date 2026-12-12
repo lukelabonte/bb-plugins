@@ -1,0 +1,42 @@
+{
+  "name": "bb-plugin-project-skills",
+  "version": "0.1.0",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "bb-plugin"
+  ],
+  "engines": {
+    "bb": ">=0.52",
+    "bbPluginSdk": ">=0.6.255"
+  },
+  "bb": {
+    "name": "Project Skills",
+    "description": "Choose, per BB project, which skill locations on disk its agents get.",
+    "branding": {
+      "icon": "FolderKanban"
+    },
+    "server": "./server.ts",
+    "skills": [
+      "skills",
+      "generated-skills"
+    ]
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "^4.6.5"
+  },
+  "devDependencies": {
+    "@get-bb/plugin-sdk": "0.6.255",
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/node": "^22.0.0",
+    "better-sqlite3": "^13.0.3",
+    "cron-parser": "^5.10.7",
+    "hono": "^4.13.24",
+    "typescript": "^5.7.0",
+    "vitest": "^3.2.4"
+  }
+}
